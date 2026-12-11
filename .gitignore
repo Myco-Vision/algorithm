@@ -99,8 +99,14 @@ venv.bak/
 ehthumbs.db
 Thumbs.db
 
+# IDE / tool caches
+.vscode/
+.vite/
+.pyrefly.json
+
 # Large training image datasets (keep trained models in models/ tracked)
 species_dataset/
 mushroom_downloads/
 mushroom_dataset/edible/*/
 mushroom_dataset/poisonous/*/
+mushroom_dataset/not_mushroom/
