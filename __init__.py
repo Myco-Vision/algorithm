@@ -1,4 +1,0 @@
-"""
-MycoVision Algorithm Package.
-"""
-

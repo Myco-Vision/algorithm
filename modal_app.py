@@ -1,19 +1,9 @@
 """
-modal_app.py — Serverless Modal Deployment for MycoVision ML
-=============================================================
-Deploys MycoVision Flask ML service to Modal (https://modal.com/)
-with automatic scale-to-zero, fast cold-starts, and dedicated GPU retraining.
-
-Architecture:
-  1. flask_app (@modal.wsgi_app):
-     - Fast CPU server for inference (/predict, /classify) and job dispatching.
-     - Never runs training in-process to avoid serverless timeouts.
-  2. retrain_on_gpu (@app.function):
-     - Dedicated worker function running on NVIDIA T4 GPU.
-     - Billed only for active training seconds (~10-15s per run).
-     - Persists new model weights and logs directly to Modal Volume.
-  3. retrain_state (modal.Dict):
-     - Real-time atomic state shared between web endpoints and GPU worker.
+modal_app.py — Serverless Modal Deployment for MycoVision ML (jb-algo branch)
+=============================================================================
+Deploys MycoVision Flask ML service from the jb-algo branch to Modal
+(https://modal.com/) with automatic scale-to-zero, fast cold-starts,
+and dedicated GPU retraining.
 """
 
 import json
@@ -50,7 +40,6 @@ web_image = (
     .add_local_file(BASE_DIR / "App.py", remote_path="/app/App.py", copy=True)
     .add_local_file(BASE_DIR / "predict.py", remote_path="/app/predict.py", copy=True)
     .add_local_file(BASE_DIR / "retrain.py", remote_path="/app/retrain.py", copy=True)
-    .add_local_file(BASE_DIR / "augmentations.py", remote_path="/app/augmentations.py", copy=True)
     .add_local_file(BASE_DIR / "species_catalog.py", remote_path="/app/species_catalog.py", copy=True)
     .add_local_file(BASE_DIR / "modal_app.py", remote_path="/app/modal_app.py", copy=True)
     .add_local_dir(BASE_DIR / "models", remote_path="/app/models", copy=True)
@@ -68,12 +57,12 @@ gpu_image = (
     )
     .add_local_file(BASE_DIR / "retrain.py", remote_path="/app/retrain.py", copy=True)
     .add_local_file(BASE_DIR / "train_species.py", remote_path="/app/train_species.py", copy=True)
-    .add_local_file(BASE_DIR / "augmentations.py", remote_path="/app/augmentations.py", copy=True)
     .add_local_file(BASE_DIR / "species_catalog.py", remote_path="/app/species_catalog.py", copy=True)
     .add_local_file(BASE_DIR / "modal_app.py", remote_path="/app/modal_app.py", copy=True)
     .add_local_dir(BASE_DIR / "models", remote_path="/app/models", copy=True)
     .add_local_dir(BASE_DIR / "mushroom_dataset", remote_path="/app/mushroom_dataset", copy=True)
 )
+
 
 # ── 4. Dedicated On-Demand GPU Retraining Function ─────────────────────────────
 @app.function(
@@ -85,8 +74,6 @@ gpu_image = (
     secrets=[
         modal.Secret.from_dict({
             "RETRAIN_API_KEY": os.environ.get("RETRAIN_API_KEY", "myco-retrain-secret"),
-            "MUSHROOM_CONFIDENCE_THRESHOLD": "0.70",
-            "OOD_MIN_CONFIDENCE_THRESHOLD": "0.60",
             "SPECIES_CONFIDENCE_THRESHOLD": "0.65",
             "CALIBRATION_TEMPERATURE": "1.4",
             "TF_CPP_MIN_LOG_LEVEL": "2",
@@ -115,7 +102,6 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="gpu_retrain_"))
     try:
-        # Reload volume so we have latest baseline logs and models
         try:
             models_volume.reload()
             persisted_log = Path("/app/models_persisted/retrain_log.json")
@@ -124,7 +110,6 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
         except Exception as vol_err:
             print(f"[WARN] Volume reload note: {vol_err}", flush=True)
 
-        # Write uploaded images to temporary folder and construct manifest
         file_manifest = []
         for idx, item in enumerate(manifest_items):
             fn = item.get("filename") or f"img_{idx}.jpg"
@@ -132,10 +117,30 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
             dest.write_bytes(item["bytes"])
             file_manifest.append({"path": str(dest), "label": item["label"]})
 
-        from retrain import run_retrain
-        result = run_retrain(manifest=file_manifest, started_at=run_started)
+        import retrain as retrain_mod
+        if hasattr(retrain_mod, "run_retrain"):
+            result = retrain_mod.run_retrain(manifest=file_manifest, started_at=run_started)
+        else:
+            new_counts = retrain_mod.ingest_images(file_manifest)
+            train_res = retrain_mod.run_training()
+            finish_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            result = {
+                "started_at":         run_started,
+                "finished_at":        finish_time,
+                "status":             "done",
+                "error":              None,
+                "new_edible":         new_counts.get("edible", 0),
+                "new_poisonous":      new_counts.get("poisonous", 0),
+                "new_not_mushroom":   new_counts.get("not_mushroom", 0),
+                "total_edible":       train_res["edible_count"],
+                "total_poisonous":    train_res["poisonous_count"],
+                "total_not_mushroom": train_res["not_mushroom_count"],
+                "total_images":       train_res["total_images"],
+                "train_accuracy":     train_res["train_accuracy"],
+                "val_accuracy":       train_res["val_accuracy"],
+            }
+            retrain_mod.append_log(result)
 
-        # Persist new weights and log to the volume
         persisted_dir = Path("/app/models_persisted")
         persisted_dir.mkdir(parents=True, exist_ok=True)
         for model_file in Path("/app/models").glob("*"):
@@ -146,7 +151,6 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
 
         models_volume.commit()
 
-        # Update shared state
         finish_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         retrain_state["current"] = {
             "state": "done",
@@ -156,7 +160,6 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
             "last_result": result,
         }
 
-        # Update history cache
         if Path("/app/retrain_log.json").exists():
             try:
                 retrain_state["history"] = json.loads(Path("/app/retrain_log.json").read_text())[:20]
@@ -184,15 +187,13 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
 @app.function(
     image=web_image,
     cpu=2,                  # 2 vCPUs for fast inference
-    memory=2048,           # 2 GB RAM
+    memory=2048,            # 2 GB RAM
     timeout=600,            # 10 minutes
     scaledown_window=15,    # Scale to zero after 15s of inactivity (saves Modal credits)
     volumes={"/app/models_persisted": models_volume},
     secrets=[
         modal.Secret.from_dict({
             "RETRAIN_API_KEY": os.environ.get("RETRAIN_API_KEY", "myco-retrain-secret"),
-            "MUSHROOM_CONFIDENCE_THRESHOLD": os.environ.get("MUSHROOM_CONFIDENCE_THRESHOLD", "0.70"),
-            "OOD_MIN_CONFIDENCE_THRESHOLD": os.environ.get("OOD_MIN_CONFIDENCE_THRESHOLD", "0.60"),
             "SPECIES_CONFIDENCE_THRESHOLD": os.environ.get("SPECIES_CONFIDENCE_THRESHOLD", "0.65"),
             "CALIBRATION_TEMPERATURE": os.environ.get("CALIBRATION_TEMPERATURE", "1.4"),
             "TF_CPP_MIN_LOG_LEVEL": "3",
@@ -203,25 +204,36 @@ def retrain_on_gpu(manifest_items: list, started_at: str | None = None):
 )
 @modal.wsgi_app(label="mycovision-ml")
 def flask_app():
-    """Mounts the Flask application from App.py as a serverless WSGI app."""
+    """Mounts the Flask application from jb-algo's App.py as a serverless WSGI app."""
     os.chdir("/app")
     if "/app" not in sys.path:
         sys.path.insert(0, "/app")
 
-    # If retrained weights exist in the persistent volume, sync them to /app/models
-    persisted_dir = Path("/app/models_persisted")
-    target_dir = Path("/app/models")
-    if persisted_dir.exists():
-        try:
-            models_volume.reload()
-        except Exception:
-            pass
-        for f in persisted_dir.glob("*"):
-            if f.is_file():
-                if f.name == "retrain_log.json":
-                    shutil.copy2(f, Path("/app/retrain_log.json"))
-                else:
-                    shutil.copy2(f, target_dir / f.name)
+    from App import app as myco_flask, _verify_retrain_key
+    import predict
+    from flask import jsonify
 
-    from App import app as myco_flask
+    if "refresh_models" not in myco_flask.view_functions:
+        @myco_flask.route("/refresh", methods=["POST"])
+        def refresh_models():
+            auth_error = _verify_retrain_key()
+            if auth_error:
+                return auth_error
+            try:
+                predict._ASSETS = None
+                predict._ASSETS_MTIME = None
+                predict._SPECIES_ASSETS = None
+                predict._SPECIES_ASSETS_MTIME = None
+                predict.load_assets()
+                species_loaded = predict.load_species_assets() is not None
+                return jsonify({
+                    "status":         "ready",
+                    "message":        "ML inference models refreshed from jb-algo and ready for new scans.",
+                    "stage1_loaded":  True,
+                    "species_loaded": species_loaded,
+                }), 200
+            except Exception as exc:
+                return jsonify({"message": f"Failed to refresh ML models: {exc}"}), 500
+
     return myco_flask
+

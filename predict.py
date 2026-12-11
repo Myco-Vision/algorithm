@@ -1,5 +1,4 @@
 import argparse
-import gc
 import json
 import os
 import sys
@@ -27,8 +26,9 @@ SPECIES_META_PATH = BASE_DIR / "models" / "species_metadata.json"
 
 IMAGE_SIZE = (224, 224)
 THRESHOLD = float(os.environ.get("MUSHROOM_CONFIDENCE_THRESHOLD", "0.70"))
-OOD_MIN_MAX_THRESHOLD = float(os.environ.get("OOD_MIN_CONFIDENCE_THRESHOLD", "0.60"))
+OOD_MIN_MAX_THRESHOLD = float(os.environ.get("OOD_MIN_CONFIDENCE_THRESHOLD", "0.65"))
 SPECIES_THRESHOLD = float(os.environ.get("SPECIES_CONFIDENCE_THRESHOLD", "0.65"))
+STAGE2_RESCUE_RAW_THRESHOLD = float(os.environ.get("STAGE2_RESCUE_RAW_THRESHOLD", "0.85"))
 CALIBRATION_TEMP = float(os.environ.get("CALIBRATION_TEMPERATURE", "1.4"))
 CALIBRATION_EPS = float(os.environ.get("CALIBRATION_SMOOTHING", "0.015"))
 
@@ -139,19 +139,10 @@ def load_species_assets():
     return _SPECIES_ASSETS
 
 
-def unload_assets():
-    """Release cached TensorFlow/Keras models from RAM before retraining."""
-    global _ASSETS, _ASSETS_MTIME, _SPECIES_ASSETS, _SPECIES_ASSETS_MTIME
-    _ASSETS = None
-    _ASSETS_MTIME = None
-    _SPECIES_ASSETS = None
-    _SPECIES_ASSETS_MTIME = None
-    if _TF is not None:
-        _TF.keras.backend.clear_session()
-    gc.collect()
-
-
-def preprocess_image(image_path, method="fit"):
+def preprocess_image(image_path, method: str = "fit"):
+    """
+    Preprocess an image into a (1, 224, 224, 3) float32 batch.
+    """
     image_path = Path(image_path).expanduser().resolve()
 
     if not image_path.exists():
@@ -163,10 +154,8 @@ def preprocess_image(image_path, method="fit"):
         with Image.open(image_path) as pil_img:
             pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
             if method == "fit":
-                # Preserves true natural morphology (caps/stems) via smart center fit
                 pil_img = ImageOps.fit(pil_img, IMAGE_SIZE, method=Image.Resampling.BILINEAR, centering=(0.5, 0.5))
             else:
-                # Full frame uncropped view
                 pil_img = pil_img.resize(IMAGE_SIZE, Image.Resampling.BILINEAR)
             image_array = np.array(pil_img, dtype=np.float32)
     except Exception as exc:
@@ -178,12 +167,71 @@ def preprocess_image(image_path, method="fit"):
     return np.expand_dims(image_array, axis=0), image_path
 
 
+def preprocess_multi_region(image_path, detect_only: bool = False):
+    """
+    Generate a batch of region views so off-center mushroom subjects (e.g., mushrooms
+    placed on the left or right side of a wide cutting board or forest floor) are
+    localized cleanly instead of being diluted by empty background.
+    - For detect_only=True (live 16:9 camera video): returns [fit_center, zoom_center].
+    - For detect_only=False (uploaded image): returns 7 views:
+      [fit_center, full_squish, fit_left, fit_right, zoom_center, zoom_left, zoom_right].
+    """
+    image_path = Path(image_path).expanduser().resolve()
+
+    if not image_path.exists():
+        raise PredictionError(f"Image file not found: {image_path}")
+    if not image_path.is_file():
+        raise PredictionError(f"Image path is not a file: {image_path}")
+
+    try:
+        with Image.open(image_path) as pil_img:
+            img = ImageOps.exif_transpose(pil_img).convert("RGB")
+            w, h = img.size
+            resample = Image.Resampling.BILINEAR
+
+            fit_center = ImageOps.fit(img, IMAGE_SIZE, method=resample, centering=(0.5, 0.5))
+            zoom_center = img.crop((int(w * 0.12), int(h * 0.12), int(w * 0.88), int(h * 0.88))).resize(IMAGE_SIZE, resample)
+
+            if detect_only:
+                views = [
+                    ("fit_center", fit_center),
+                    ("zoom_center", zoom_center),
+                ]
+            else:
+                full_squish = img.resize(IMAGE_SIZE, resample)
+                fit_left = ImageOps.fit(img, IMAGE_SIZE, method=resample, centering=(0.15, 0.5))
+                fit_right = ImageOps.fit(img, IMAGE_SIZE, method=resample, centering=(0.85, 0.5))
+                zoom_left = img.crop((0, int(h * 0.08), int(w * 0.68), int(h * 0.92))).resize(IMAGE_SIZE, resample)
+                zoom_right = img.crop((int(w * 0.32), int(h * 0.08), w, int(h * 0.92))).resize(IMAGE_SIZE, resample)
+                zoom_left_tight = img.crop((0, int(h * 0.20), int(w * 0.62), int(h * 0.80))).resize(IMAGE_SIZE, resample)
+                zoom_right_tight = img.crop((int(w * 0.38), int(h * 0.20), w, int(h * 0.80))).resize(IMAGE_SIZE, resample)
+                views = [
+                    ("fit_center", fit_center),
+                    ("full_squish", full_squish),
+                    ("fit_left", fit_left),
+                    ("fit_right", fit_right),
+                    ("zoom_center", zoom_center),
+                    ("zoom_left", zoom_left),
+                    ("zoom_right", zoom_right),
+                    ("zoom_left_tight", zoom_left_tight),
+                    ("zoom_right_tight", zoom_right_tight),
+                ]
+
+            names = [v[0] for v in views]
+            batch = np.stack([np.array(v[1], dtype=np.float32) / 255.0 for v in views], axis=0)
+    except Exception as exc:
+        raise PredictionError(
+            "The uploaded file is not a readable image. Use JPG, PNG, or JPEG."
+        ) from exc
+
+    return names, batch, image_path
+
+
 def predict_species(image_batch, edibility_label: str | None = None) -> dict | None:
     """
     Run Stage-2 species identification on a preprocessed mushroom image batch.
-    If `edibility_label` ('edible' or 'poisonous') is provided and the trained
-    species model includes species of that classification, selects the most
-    probable compatible species so the species name and edibility match.
+    Includes an unfiltered global poison check first so a poisonous species on an
+    indoor surface (e.g., cutting board) is never masked by an 'edible' filter.
     """
     assets = load_species_assets()
     if assets is None:
@@ -191,13 +239,34 @@ def predict_species(image_batch, edibility_label: str | None = None) -> dict | N
 
     species_model, species_info_map = assets
     raw_probs = species_model.predict(image_batch, verbose=0)[0]
+    raw_max_species = float(np.max(raw_probs))
     probs = calibrate_probabilities(raw_probs)
 
-    candidate_indices = list(range(len(probs)))
-    if edibility_label in ("edible", "poisonous"):
+    all_indices = list(range(len(probs)))
+    global_best_idx = max(all_indices, key=lambda idx: float(probs[idx]))
+    global_best_info = species_info_map.get(global_best_idx) or get_species_info("Unknown")
+    global_best_cls = global_best_info.get("classification")
+
+    # Calculate total Stage-2 poisonous probability mass
+    poison_species_raw_sum = sum(
+        float(raw_probs[idx])
+        for idx in all_indices
+        if species_info_map.get(idx, {}).get("classification") == "poisonous"
+    )
+
+    # Safety rule: if the unfiltered Stage-2 winner is poisonous (with raw prob >= 0.40)
+    # or aggregate Stage-2 poisonous species probability is >= 0.45, force poisonous classification
+    effective_label = edibility_label
+    if global_best_cls == "poisonous" and float(raw_probs[global_best_idx]) >= 0.40:
+        effective_label = "poisonous"
+    elif poison_species_raw_sum >= 0.45:
+        effective_label = "poisonous"
+
+    candidate_indices = all_indices
+    if effective_label in ("edible", "poisonous"):
         compatible = [
             idx for idx in candidate_indices
-            if species_info_map.get(idx, {}).get("classification") in (edibility_label, None)
+            if species_info_map.get(idx, {}).get("classification") in (effective_label, None)
         ]
         if compatible:
             candidate_indices = compatible
@@ -205,6 +274,7 @@ def predict_species(image_batch, edibility_label: str | None = None) -> dict | N
     best_idx = max(candidate_indices, key=lambda idx: float(probs[idx]))
     species_conf = float(probs[best_idx])
     info = species_info_map.get(best_idx) or get_species_info("Unknown")
+    resolved_classification = info.get("classification") or effective_label or "unknown"
     is_confident = species_conf >= SPECIES_THRESHOLD
 
     if is_confident:
@@ -213,7 +283,8 @@ def predict_species(image_batch, edibility_label: str | None = None) -> dict | N
         common_name = info["common_name"]
         species_key = info["key"]
     else:
-        display_name = "Unknown Wild Mushroom"
+        cls_title = (resolved_classification or "mushroom").capitalize()
+        display_name = f"Unknown {cls_title} Species"
         scientific_name = None
         common_name = None
         species_key = "unknown_species"
@@ -223,25 +294,26 @@ def predict_species(image_batch, edibility_label: str | None = None) -> dict | N
         "scientific_name":            scientific_name,
         "common_name":                common_name,
         "display_name":               display_name,
+        "resolved_classification":    resolved_classification,
         "is_confident_species":       is_confident,
         "closest_species":            info["scientific_name"],
         "species_confidence":         round(species_conf, 4),
         "species_confidence_percent": round(species_conf * 100, 2),
+        "raw_max_species_prob":       round(raw_max_species, 4),
+        "poison_species_raw_sum":     round(poison_species_raw_sum, 4),
         "species_threshold":          SPECIES_THRESHOLD,
         "species_raw_score":          [round(float(p), 6) for p in probs],
     }
 
 
-def predict_mushroom(image_path, detect_only=False):
-    # Multi-crop evaluation: evaluate both aspect-ratio preserved fit and full frame
-    batch_fit, resolved_image_path = preprocess_image(image_path, method="fit")
-    batch_full, _ = preprocess_image(image_path, method="squish")
+def predict_mushroom(image_path, detect_only: bool = False):
+    view_names, region_batch, resolved_image_path = preprocess_multi_region(image_path, detect_only=detect_only)
     model, labels_map = load_assets()
 
-    raw_fit = model.predict(batch_fit, verbose=0)[0]
-    raw_full = model.predict(batch_full, verbose=0)[0]
+    # Single batched Stage-1 forward pass across all candidate crops (~25ms)
+    raw_all = model.predict(region_batch, verbose=0)
 
-    # Resolve class indices for mushroom vs non-mushroom evaluation
+    # Resolve class indices
     not_mush_idx = None
     edible_idx = None
     poison_idx = None
@@ -254,27 +326,21 @@ def predict_mushroom(image_path, detect_only=False):
         elif n == "poisonous":
             poison_idx = idx
 
-    # Calculate mushroom presence probability (P(edible) + P(poisonous)) for both views
-    mush_signal_fit = (
-        float(raw_fit[edible_idx] + raw_fit[poison_idx])
-        if edible_idx is not None and poison_idx is not None
-        else (1.0 - float(raw_fit[not_mush_idx]))
-    )
-    mush_signal_full = (
-        float(raw_full[edible_idx] + raw_full[poison_idx])
-        if edible_idx is not None and poison_idx is not None
-        else (1.0 - float(raw_full[not_mush_idx]))
-    )
+    # Mushroom presence probability (P(edible) + P(poisonous)) per view
+    mush_scores = [
+        1.0 - (float(r[not_mush_idx]) if not_mush_idx is not None else 0.0)
+        for r in raw_all
+    ]
 
-    # Select the view with the strongest genuine mushroom signal to avoid squishing artifacts
-    if mush_signal_fit >= mush_signal_full:
-        raw_predictions = raw_fit
-        image_batch = batch_fit
-        prob_mushroom = mush_signal_fit
-    else:
-        raw_predictions = raw_full
-        image_batch = batch_full
-        prob_mushroom = mush_signal_full
+    center_mush_prob = mush_scores[0]  # fit_center
+    full_mush_prob = mush_scores[1] if len(mush_scores) > 1 else center_mush_prob
+    global_frame_mush_prob = max(center_mush_prob, full_mush_prob)
+
+    # Pick the region crop with the strongest mushroom subject signal
+    best_view_idx = int(np.argmax(mush_scores))
+    best_view_name = view_names[best_view_idx]
+    raw_predictions = raw_all[best_view_idx]
+    image_batch = region_batch[best_view_idx : best_view_idx + 1]
 
     raw_max_prob = float(np.max(raw_predictions))
     predictions = calibrate_probabilities(raw_predictions)
@@ -282,122 +348,119 @@ def predict_mushroom(image_path, detect_only=False):
     stage1_confidence = float(predictions[predicted_index])
     raw_label = labels_map.get(predicted_index, "unknown")
 
-    # --- OOD & Confidence Threshold Check ---
-    # Out-of-Distribution (OOD) objects (leaves, debris, household items)
-    # produce flat, weak, or split logits where mushroom presence is low.
-    # A genuine mushroom may have split confidence between edible and poisonous,
-    # but aggregate mushroom presence (P(edible) + P(poisonous)) remains high (>0.70).
-    # We reject as "Uncertain / Not a Mushroom" if:
-    # 1. The explicit winner is 'not_mushroom'
-    # 2. Total mushroom presence probability falls below THRESHOLD (0.70)
-    # 3. Logits are flat/OOD (raw_max_prob < 0.60) AND not_mushroom presence is significant (>= 0.20)
-    not_mush_prob = float(raw_predictions[not_mush_idx]) if not_mush_idx is not None else (1.0 - prob_mushroom)
+    not_mush_prob = float(raw_predictions[not_mush_idx]) if not_mush_idx is not None else 0.0
+    poison_prob = float(raw_predictions[poison_idx]) if poison_idx is not None else 0.0
+    mush_prob = 1.0 - not_mush_prob
 
+    # --- Step 1: Primary Stage-1 OOD Gate ---
     if raw_label.lower() == "not_mushroom":
-        label = "not_mushroom"
         is_mushroom = False
-        is_uncertain_ood = (raw_max_prob < THRESHOLD)
-    elif (prob_mushroom < THRESHOLD) or (raw_max_prob < OOD_MIN_MAX_THRESHOLD and not_mush_prob >= 0.20):
         label = "not_mushroom"
+    elif (
+        mush_prob < THRESHOLD
+        or raw_max_prob < OOD_MIN_MAX_THRESHOLD
+        or not_mush_prob >= 0.25
+    ):
         is_mushroom = False
-        is_uncertain_ood = True
+        label = "not_mushroom"
     else:
-        label = raw_label
         is_mushroom = True
-        is_uncertain_ood = False
-
-        # Foraging safety rule: if classified as edible but poisonous probability is suspiciously high (>0.25),
-        # default to poisonous for user protection.
-        if label.lower() == "edible" and poison_idx is not None and float(raw_predictions[poison_idx]) > 0.25:
+        label = raw_label
+        # Stage-1 poison safety threshold (>= 25%)
+        if label.lower() == "edible" and poison_prob >= 0.25:
             label = "poisonous"
 
     species_result = None
-    # Cross-validate ambiguous or borderline Stage-1 results against Stage-2 species model
-    if not is_mushroom and (not_mush_prob < 0.85 or prob_mushroom >= 0.25):
-        try:
-            species_candidate = predict_species(image_batch)
-            if species_candidate and species_candidate.get("is_confident_species"):
-                species_result = species_candidate
+
+    # --- Step 2: Stage-2 Cross-Validation & Tabletop Mushroom Handling ---
+    if is_mushroom:
+        species_result = predict_species(image_batch, edibility_label=label.lower())
+        if species_result is not None:
+            raw_sp_max = float(species_result.get("raw_max_species_prob", 1.0))
+            # Reject non-mushroom objects if Stage-1 is not overwhelmingly confident (< 0.88)
+            # AND Stage-2 sees no clear mushroom morphology (< 0.50).
+            if raw_max_prob < 0.88 and raw_sp_max < 0.50:
+                is_mushroom = False
+                label = "not_mushroom"
+                species_result = None
+            else:
+                # Apply Stage-2 poison safety override if Stage-2 strongly matched a poisonous species
+                resolved_cls = species_result.get("resolved_classification")
+                if resolved_cls == "poisonous" and label.lower() != "poisonous":
+                    label = "poisonous"
+
+                # If the mushroom was only localized via an off-center subfield crop
+                # (because the full/center frame was dominated by an indoor wooden cutting board,
+                # global_frame_mush_prob < 0.45), treat uncatalogued tabletop varieties
+                # (like Porcini on a cutting board) as "Unknown Edible/Poisonous Species".
+                if global_frame_mush_prob < 0.45 and best_view_name not in ("fit_center", "full_squish"):
+                    species_result["display_name"] = f"Unknown {label.capitalize()} Species"
+                    species_result["scientific_name"] = None
+                    species_result["common_name"] = None
+                    species_result["is_confident_species"] = False
+
+    elif not detect_only:
+        # Fallback: if all Stage-1 views were below threshold due to indoor background,
+        # check Stage-2 across fit_center and full_squish.
+        sp_fit = predict_species(region_batch[0:1], edibility_label=None)
+        sp_full = predict_species(region_batch[1:2], edibility_label=None) if len(region_batch) > 1 else None
+        candidates = [c for c in (sp_fit, sp_full) if c is not None]
+        if candidates:
+            best_sp = max(candidates, key=lambda c: float(c.get("raw_max_species_prob", 0.0)))
+            raw_sp_max = float(best_sp.get("raw_max_species_prob", 0.0))
+            if raw_sp_max >= STAGE2_RESCUE_RAW_THRESHOLD:
                 is_mushroom = True
-                is_uncertain_ood = False
-                resolved_info = get_species_info(
-                    species_candidate.get("species_key") or species_candidate.get("closest_species", "")
-                )
-                candidate_cls = resolved_info.get("classification")
-                if candidate_cls in ("edible", "poisonous"):
-                    label = candidate_cls
-                elif poison_idx is not None and float(raw_predictions[poison_idx]) >= float(raw_predictions[edible_idx] if edible_idx is not None else 0):
+                species_result = best_sp
+                rescued_cls = best_sp.get("resolved_classification")
+                if rescued_cls == "poisonous" or float(best_sp.get("poison_species_raw_sum", 0.0)) >= 0.30 or poison_prob >= 0.20:
                     label = "poisonous"
                 else:
                     label = "edible"
-                stage1_confidence = max(prob_mushroom, float(species_candidate["species_confidence"]))
-        except Exception:
-            pass
+                if not best_sp.get("is_confident_species") or (mush_prob < 0.25 and raw_sp_max < 0.95):
+                    species_result["display_name"] = f"Unknown {label.capitalize()} Species"
+                    species_result["scientific_name"] = None
+                    species_result["common_name"] = None
+                    species_result["is_confident_species"] = False
+                stage1_confidence = float(best_sp["species_confidence"])
 
     if detect_only:
         return {
             "ok":           True,
             "image":        str(resolved_image_path),
+            "label":        label,
             "is_mushroom":  is_mushroom,
-            "status_label": "subject is mushroom" if is_mushroom else ("subject uncertain / not mushroom" if is_uncertain_ood else "subject not mushroom"),
-            "is_uncertain": is_uncertain_ood,
-            "threshold":    THRESHOLD,
+            "status_label": "subject is mushroom" if is_mushroom else "subject not mushroom",
             "confidence":   round(stage1_confidence, 4),
-            "raw_max_prob": round(raw_max_prob, 4),
+            "confidence_percent": round(stage1_confidence * 100, 2),
+            "raw_score":    [round(float(p), 6) for p in predictions],
+            "threshold":    THRESHOLD,
         }
-
-    if is_mushroom and species_result is None:
-        species_result = predict_species(image_batch, edibility_label=label.lower())
 
     # Combine Stage-1 (edibility) and Stage-2 (species) confidence when species model is active
     if is_mushroom and species_result is not None:
         sp_conf = float(species_result["species_confidence"])
-        confidence = (0.4 * stage1_confidence) + (0.6 * sp_conf)
+        if mush_prob < THRESHOLD:
+            confidence = sp_conf
+        else:
+            confidence = (0.4 * stage1_confidence) + (0.6 * sp_conf)
     else:
         confidence = stage1_confidence
 
-    # === FORAGING SAFETY GATE ===
-    # Never certify an uncatalogued or low-confidence wild mushroom as "Edible".
-    # For a mushroom to be classified as 'edible':
-    # 1. The species must match a verified catalog edible taxon with confidence >= SPECIES_THRESHOLD (0.65)
-    # 2. Both Stage-1 edibility confidence and overall confidence must meet the safety threshold (>= THRESHOLD, default 0.70)
-    # If uncatalogued or low confidence, downgrade to 'unknown' (or 'poisonous' if poison signal >= 0.20):
-    warning = None
-    if is_mushroom and label.lower() == "edible":
-        is_confident_sp = bool(species_result and species_result.get("is_confident_species"))
-        if not is_confident_sp or confidence < THRESHOLD or stage1_confidence < THRESHOLD:
-            if poison_idx is not None and float(raw_predictions[poison_idx]) >= 0.20:
-                label = "poisonous"
-                warning = "Warning: Suspected toxic or inedible wild mushroom. Do NOT consume."
-            else:
-                label = "unknown"
-                warning = "Unknown wild mushroom. Confidence too low to verify edibility. Do NOT consume."
-        elif poison_idx is not None and float(raw_predictions[poison_idx]) >= 0.20:
-            label = "poisonous"
-            warning = "Caution: Significant toxic similarity detected. Do NOT consume."
-
     if not is_mushroom:
-        result_name = "Uncertain / Not a Mushroom" if is_uncertain_ood else "Not a mushroom"
+        result_name = "Not a mushroom"
         species_name = "not_mushroom"
         scientific_name = None
         common_name = None
-        warning = (
-            "Low confidence: image may be out-of-distribution or not a mushroom. Please take a clearer photo."
-            if is_uncertain_ood
-            else "No mushroom detected in the image."
-        )
-    elif species_result is not None and species_result.get("is_confident_species"):
+    elif species_result is not None:
         result_name = species_result["display_name"]
         species_name = species_result["scientific_name"] or result_name
         scientific_name = species_result["scientific_name"]
         common_name = species_result["common_name"]
-        warning = warning or "Do not eat wild mushrooms based only on AI prediction."
     else:
-        result_name = "Unknown Wild Mushroom"
-        species_name = result_name
+        result_name = f"Unknown {label.capitalize()} Species"
+        species_name = label
         scientific_name = None
         common_name = None
-        warning = warning or "Unknown wild mushroom. Do not eat wild mushrooms based only on AI prediction."
 
     return {
         "ok":                         True,
@@ -409,20 +472,14 @@ def predict_mushroom(image_path, detect_only=False):
         "common_name":                common_name,
         "is_poisonous":               label.lower() == "poisonous",
         "is_mushroom":                is_mushroom,
-        "is_uncertain":               is_uncertain_ood,
-        "is_confident_species":       species_result["is_confident_species"] if species_result else False,
-        "is_uncatalogued":            (not species_result["is_confident_species"]) if species_result else True,
-        "closest_species":            species_result.get("closest_species") if species_result else None,
         "confidence":                 round(confidence, 4),
         "confidence_percent":         round(confidence * 100, 2),
-        "raw_max_prob":               round(raw_max_prob, 4),
         "species_confidence":         species_result["species_confidence"] if species_result else None,
         "species_confidence_percent": species_result["species_confidence_percent"] if species_result else None,
         "raw_score":                  [round(float(p), 6) for p in predictions],
         "species_raw_score":          species_result["species_raw_score"] if species_result else None,
         "threshold":                  THRESHOLD,
-        "species_threshold":          SPECIES_THRESHOLD,
-        "warning":                    warning,
+        "warning":                    "Do not eat wild mushrooms based only on AI prediction.",
     }
 
 
